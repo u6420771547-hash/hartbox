@@ -1,10 +1,8 @@
 //! Basic-block execution.
 //!
-//! A block is a straight run of decoded instructions. It starts at some pc and
-//! ends at the first control transfer or system instruction, at a size limit,
-//! or at a 4 KiB page boundary. Each block is decoded once and then reused, so
-//! the hot loop pays for one translation and one cache lookup per block rather
-//! than per instruction.
+//! A block is a page-local run of decoded instructions. Conditional branches
+//! can continue in the same run or link to a different block. Unconditional
+//! control transfers, system instructions, and the length limit end the run.
 //!
 //! Coherence: decoding a block marks the halfwords it came from in
 //! `Bus::code_bits`. A store that touches a marked halfword bumps the page's
@@ -19,7 +17,7 @@ use std::ptr;
 use crate::arch::*;
 use crate::bus::Bus;
 use crate::hart::{ftlb_index, Hart, Res, Trap, RAS_SIZE};
-use crate::insn::{decode16, decode32, DInsn, DecodeCache, Op, Step};
+use crate::insn::{decode16, decode32, DInsn, DecodeCache, Op, Step, UNRESOLVED_LINK};
 use crate::mmu::Access;
 
 mod bulk;
@@ -31,7 +29,8 @@ mod writeback;
 #[cfg(test)]
 mod overhaul_tests;
 pub(crate) use dispatch::{invoke, pre1, pre2, pre3, pre4, pre5, pre6, pre7, pre8};
-use dispatch::{operands, PRELOAD_OPERANDS};
+pub use dispatch::StepBus;
+use dispatch::operands;
 use fusion::{commute_for_forwarding, first_forward, forward_store, jump_step, memory_with_gap, overwrite_pair, pair_step, quad_step, triple_step, xbr_step};
 
 /// Longest block, in instructions.
@@ -45,7 +44,7 @@ const PAGE_CHUNK: usize = 64;
 type StartChunk = [Option<ptr::NonNull<Block>>; PAGE_CHUNK];
 
 // Link slots and decoded instructions are aligned, leaving this tag bit free.
-const LINK_CHECKED: usize = 1;
+const LINK_CHECKED: usize = UNRESOLVED_LINK;
 
 /// Entries in the per-hart block cache (a power of two).
 pub(crate) const BCACHE_SIZE: usize = 1024;
@@ -71,7 +70,7 @@ fn bcache_index(pc: u64) -> usize {
     (((pc >> 1) ^ (pc >> 11)) as usize) & (BCACHE_SIZE - 1)
 }
 
-/// A decoded straight-line run of instructions.
+/// A decoded run of instructions confined to one physical page.
 ///
 /// Blocks are keyed by physical address, so one block can be reached through
 /// several virtual aliases of the same page. It therefore records no pc: the
@@ -429,7 +428,7 @@ impl Hart {
         let mut loop_ends = [0u8; MAX_BLOCK + 1];
         if cooperative {
             for (end, d) in ops[..n - 1].iter().enumerate() {
-                if matches!(d.op, Op::Beq | Op::Bltu | Op::Bne) && d.imm < 0 {
+                if is_cond_branch(d.op) && d.imm < 0 {
                     let target = d.off + d.imm;
                     if let Ok(start) = ops[..end].binary_search_by_key(&target, |op| op.off) {
                         if loop_ends[start] == 0 {
@@ -496,9 +495,9 @@ impl Hart {
             // translation and bounds validation. This is selected from the ISA
             // operands alone; no program identities or profiles are involved.
             let memory = memory_run(&ops[i..n - 1], cooperative);
-            if let Some((len, step)) = memory.filter(|(len, _)| *len >= 4) {
-                plan[i] = Some(step);
-                i += len;
+            if let Some(run) = memory.filter(|run| run.len >= 4) {
+                plan[i] = Some(run.install(&ops[i..]));
+                i += run.len;
                 continue;
             }
             if skip & 32 == 0 && !flow[i] && !flow[i + 1] {
@@ -543,9 +542,9 @@ impl Hart {
                     continue;
                 }
             }
-            if let Some((len, step)) = memory.filter(|(len, _)| *len == 3) {
-                plan[i] = Some(step);
-                i += len;
+            if let Some(run) = memory.filter(|run| run.len == 3) {
+                plan[i] = Some(run.install(&ops[i..]));
+                i += run.len;
                 continue;
             }
             if i + 3 < n {
@@ -582,6 +581,11 @@ impl Hart {
                 i += 2;
                 continue;
             }
+            if let Some(step) = idioms::scaled_add(&ops[i], &ops[i + 1]) {
+                plan[i] = Some(step);
+                i += 2;
+                continue;
+            }
             if skip & 8 == 0 && !flow[i] && fuses(&ops[i]) {
                 // Which operands of the branch are what `ops[i]` writes.
                 let (a, br) = (&ops[i], &ops[i + 1]);
@@ -596,9 +600,9 @@ impl Hart {
                     continue;
                 }
             }
-            if let Some((len, step)) = memory.filter(|(len, _)| *len == 2) {
-                plan[i] = Some(step);
-                i += len;
+            if let Some(run) = memory.filter(|run| run.len == 2) {
+                plan[i] = Some(run.install(&ops[i..]));
+                i += run.len;
                 continue;
             }
             if let Some(step) = mixed_memory_pair(&ops[i], &ops[i + 1]) {
@@ -698,7 +702,8 @@ impl Hart {
         // forward through the block's own instructions.
         #[cfg(feature = "counters")]
         { self.in_block = true; }
-        let n = unsafe { go_tlb(chain, self.ltlb_cur, self, bus, base, 0, 0) };
+        let step_bus = StepBus::enter(self, bus);
+        let n = unsafe { go_tlb(chain, self.ltlb_cur, self, step_bus, base, 0, 0) };
         #[cfg(feature = "counters")]
         { self.in_block = false; }
         self.instret = self.instret.wrapping_add(n);
@@ -872,7 +877,7 @@ fn unfolded_imm(d: &DInsn) -> i32 {
 // ------------------------------------------------------------ threaded steps
 //
 // A step runs one unit of a block and tail-calls the next one. Besides the hart,
-// the bus, the instruction and the pc, it takes `fa` and `fb`: the preceding results, or a result and preloaded operands. A unit that writes a register also
+// the bus, the instruction and the pc, it takes `fa` and `fb`: the two preceding results. A unit that writes a register also
 // stores its result in the register file, so the register file is always
 // current. For each operand, `build_block` decides once whether it is read from
 // the register file or taken from `fa` or `fb`, so no run-time test is needed.
@@ -984,7 +989,7 @@ pub(crate) const fn writes_register(op: Op) -> bool {
 /// Load `W` bytes from `va` on the fast path, or `None` when the instruction
 /// has to go through the ordinary step. Used by generated runs.
 #[inline(always)]
-pub(crate) unsafe fn spec_load<const W: usize, const SIGNED: bool>(tlb: *mut crate::hart::FastTlb, h: &Hart, _bus: &Bus, va: u64) -> Option<u64> {
+pub(crate) unsafe fn spec_load<const W: usize, const SIGNED: bool>(tlb: *mut crate::hart::FastTlb, h: &Hart, _bus: StepBus, va: u64) -> Option<u64> {
     let raw = tlb_load::<W>(tlb, h, va)?;
     Some(if SIGNED { extend::<W, true>(raw) } else { raw })
 }
@@ -992,7 +997,7 @@ pub(crate) unsafe fn spec_load<const W: usize, const SIGNED: bool>(tlb: *mut cra
 /// Store `W` bytes on the fast path, or `false` when the ordinary step has to
 /// run (the page holds decoded code, or the access is not plain RAM).
 #[inline(always)]
-pub(crate) unsafe fn spec_store<const W: usize>(tlb: *mut crate::hart::FastTlb, h: &Hart, _bus: &mut Bus, va: u64, v: u64) -> bool {
+pub(crate) unsafe fn spec_store<const W: usize>(tlb: *mut crate::hart::FastTlb, h: &Hart, _bus: StepBus, va: u64, v: u64) -> bool {
     tlb_store::<W>(tlb, h, va, v)
 }
 
@@ -1047,7 +1052,7 @@ unsafe fn tlb_entry(tlb: *mut crate::hart::FastTlb, va: u64) -> crate::hart::Fas
 /// at index `k`. Used when a memory instruction cannot take the fast path.
 pub(crate) unsafe fn spec_step_at(chain: Chain, tlb: *mut crate::hart::FastTlb, 
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     k: usize,
 ) -> u64 {
@@ -1299,13 +1304,14 @@ impl Edge {
 
 /// Leave through an instruction that has already set `h.pc` to a dynamic target.
 #[inline(always)]
-unsafe fn finish(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, k: u64) -> u64 {
+unsafe fn finish(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, k: u64) -> u64 {
     let left = chain.left(h);
+    let remaining = left.wrapping_sub(k);
     crate::counters::inc(&crate::counters::EXITS);
     if k < left {
-        return follow_or_return(tlb, h, bus, left - k, d, Edge::INDIRECT);
+        return follow_or_return(tlb, h, bus, remaining, d, Edge::INDIRECT);
     }
-    chain.executed(h, k)
+    h.chain_budget.wrapping_sub(remaining)
 }
 
 /// A call's terminator is never executed. Its link slot caches the continuation
@@ -1325,18 +1331,18 @@ unsafe fn ras_push_return(h: &mut Hart, term: *const DInsn, ret: u64) {
     e.pc = if same_page { ret } else { u64::MAX };
     e.stamp = h.cache_stamp;
     e.term = term;
-    e.next = if same_page { (*term).link.get() } else { 0 };
+    e.next = if same_page { (*term).link.get() } else { UNRESOLVED_LINK };
     // A cached continuation is on the call page, which was already recorded
     // when the chain entered it.
 }
 
 #[inline(always)]
-pub(crate) unsafe fn finish_jalr(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn) -> u64 {
+pub(crate) unsafe fn finish_jalr(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn) -> u64 {
     finish_jalr_to(chain, tlb, h, bus, d, h.pc)
 }
 
 #[inline(always)]
-unsafe fn finish_jalr_to(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, target: u64) -> u64 {
+unsafe fn finish_jalr_to(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, target: u64) -> u64 {
     let di = &*d;
     if di.rd == 0 {
         if (di.rs1 == 1 || di.rs1 == 5) && di.imm == 0 {
@@ -1351,12 +1357,12 @@ unsafe fn finish_jalr_to(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut H
 /// Most indirect branches hit their most recent target. Keep this check
 /// in the branch handler, with the guest PC still in a host register.
 #[inline(always)]
-unsafe fn finish_indirect_to(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, target: u64) -> u64 {
+unsafe fn finish_indirect_to(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, target: u64) -> u64 {
     let k = retired(h, d) + 1;
     let left = chain.left(h);
+    let remaining = left.wrapping_sub(k);
     crate::counters::inc(&crate::counters::EXITS);
     if k < left {
-        let remaining = left - k;
         if let Some(next) = (*block_of(d)).links[0].get(target, h.cache_stamp) {
             crate::counters::inc(&crate::counters::LINK_HIT);
             crate::counters::inc(&crate::counters::BLOCKS_CHAINED);
@@ -1367,25 +1373,25 @@ unsafe fn finish_indirect_to(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &m
         return follow_or_return(tlb, h, bus, remaining, d, Edge::INDIRECT);
     }
     h.pc = target;
-    chain.executed(h, k)
+    h.chain_budget.wrapping_sub(remaining)
 }
 
 /// Predict only the block pointer. The actual guest target and fetch stamp must
 /// match the return-stack entry before its cached continuation can be used.
 #[inline(always)]
-unsafe fn finish_ret(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, target: u64) -> u64 {
+unsafe fn finish_ret(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, target: u64) -> u64 {
     let k = retired(h, d) + 1;
     let left = chain.left(h);
+    let remaining = left.wrapping_sub(k);
     crate::counters::inc(&crate::counters::EXITS);
     let sp = h.ras_sp;
     h.ras_sp = sp.wrapping_sub(1);
     if k < left {
-        let remaining = left - k;
         let e = *h.ras.get_unchecked(sp & (RAS_SIZE - 1));
         // The chain's blocks remain allocated until control returns to the run
         // loop. FENCE.I detects a newer code epoch before continuing.
         if e.pc == target && e.stamp == h.cache_stamp {
-            if e.next != 0 {
+            if e.next > UNRESOLVED_LINK {
                 crate::counters::inc(&crate::counters::LINK_HIT);
                 crate::counters::inc(&crate::counters::BLOCKS_CHAINED);
                 let next = Chain::enter(h, target, remaining);
@@ -1398,12 +1404,12 @@ unsafe fn finish_ret(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart,
         return follow_or_return(tlb, h, bus, remaining, d, Edge::INDIRECT);
     }
     h.pc = target;
-    chain.executed(h, k)
+    h.chain_budget.wrapping_sub(remaining)
 }
 
 /// Wrapper for generated handlers that already materialized the destination PC.
 #[inline(always)]
-pub(crate) unsafe fn finish_direct(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, k: u64) -> u64 {
+pub(crate) unsafe fn finish_direct(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, k: u64) -> u64 {
     finish_direct_to(chain, tlb, h, bus, d, k, h.pc, 0, 0)
 }
 
@@ -1414,7 +1420,7 @@ pub(crate) unsafe fn finish_direct_to(
     chain: Chain,
     tlb: *mut crate::hart::FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     k: u64,
     target: u64,
@@ -1422,33 +1428,49 @@ pub(crate) unsafe fn finish_direct_to(
     fb: u64,
 ) -> u64 {
     let left = chain.left(h);
+    let remaining = left.wrapping_sub(k);
     crate::counters::inc(&crate::counters::EXITS);
     #[cfg(feature = "counters")]
     if h.in_block {
         classify_inblock(chain, h, d, target);
     }
     if k < left {
-        let remaining = left - k;
         let link = (*d).link.get();
-        let next = if link & LINK_CHECKED == 0 {
-            link as *const DInsn
-        } else {
-            let slot = &*((link & !LINK_CHECKED) as *const LinkSlot);
-            slot.get(target, h.cache_stamp).unwrap_or(ptr::null())
-        };
-        if !next.is_null() {
+        if link & LINK_CHECKED == 0 {
             crate::counters::inc(&crate::counters::LINK_HIT);
             crate::counters::inc(&crate::counters::BLOCKS_CHAINED);
             let state = Chain::enter(h, target, remaining);
-            return go_tlb(state, tlb, h, bus, next, fa, fb);
+            return go_tlb(state, tlb, h, bus, link as *const DInsn, fa, fb);
         }
-        h.pc = target;
-        let same_page = (target ^ chain.pc(h)) >> 12 == 0;
-        let edge = if same_page { Edge::same_page(d) } else { Edge::cross_page(d) };
-        return follow_or_return(tlb, h, bus, remaining, d, edge);
+        let base = chain.pc(h);
+        let source = Chain::enter(h, base, remaining);
+        return finish_direct_slow(source, tlb, h, bus, d, target, link);
     }
     h.pc = target;
-    chain.executed(h, k)
+    h.chain_budget.wrapping_sub(remaining)
+}
+
+/// A checked or unresolved edge. Keep alias and translation validation out of
+/// the same-page exit handlers.
+#[inline(never)]
+unsafe fn finish_direct_slow(
+    chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus,
+    d: *const DInsn, target: u64, link: usize,
+) -> u64 {
+    let remaining = chain.left(h);
+    if link != UNRESOLVED_LINK {
+        let slot = &*((link & !LINK_CHECKED) as *const LinkSlot);
+        if let Some(next) = slot.get(target, h.cache_stamp) {
+            crate::counters::inc(&crate::counters::LINK_HIT);
+            crate::counters::inc(&crate::counters::BLOCKS_CHAINED);
+            let state = Chain::enter(h, target, remaining);
+            return go_tlb(state, tlb, h, bus, next, 0, 0);
+        }
+    }
+    let same_page = (target ^ chain.pc(h)) >> 12 == 0;
+    let edge = if same_page { Edge::same_page(d) } else { Edge::cross_page(d) };
+    h.pc = target;
+    follow_or_return(tlb, h, bus, remaining, d, edge)
 }
 
 /// Counters only: is the target of this taken exit an instruction of the same block?
@@ -1480,7 +1502,7 @@ unsafe fn classify_inblock(chain: Chain, h: &Hart, d: *const DInsn, target: u64)
 /// Resolve a warmed successor. Only a miss needs to remember the source block
 /// for the run loop, so linked exits never store an active-block pointer.
 #[inline(never)]
-unsafe fn follow_or_return(tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, remaining: u64, d: *const DInsn, edge: Edge) -> u64 {
+unsafe fn follow_or_return(tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, remaining: u64, d: *const DInsn, edge: Edge) -> u64 {
     if edge.0.is_null() {
         crate::counters::inc(&crate::counters::FOLLOW_INDIRECT);
     } else {
@@ -1501,7 +1523,7 @@ unsafe fn follow_or_return(tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &m
         pending.fill(next);
         Block::ops_ptr(next)
     } else {
-        match revalidate(h, bus, cur, stamp) {
+        match revalidate(h, &mut *bus.get(h), cur, stamp) {
             Some(next) => {
                 pending.fill(next);
                 Block::ops_ptr(next)
@@ -1556,14 +1578,20 @@ unsafe fn revalidate(h: &mut Hart, bus: &mut Bus, cur: &Block, stamp: u64) -> Op
 
 #[cfg(test)]
 unsafe fn go(h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
-    go_tlb(Chain::from_hart(h), h.ltlb_cur, h, bus, d, fa, fb)
+    let step_bus = StepBus::enter(h, bus);
+    go_tlb(Chain::from_hart(h), h.ltlb_cur, h, step_bus, d, fa, fb)
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn invoke_test(step: Step, h: &mut Hart, bus: &mut Bus, d: *const DInsn) -> u64 {
+    let step_bus = StepBus::enter(h, bus);
+    invoke(step, Chain::from_hart(h), h.ltlb_cur, h, step_bus, d, 0, 0)
 }
 
 /// Run the unit at `d`, preserving the active TLB and (on ARM64) the count at
-/// this block's entry. The native dispatch supplies the current operands in
-/// the argument that otherwise holds the second forwarded result.
+/// this block's entry. Native dispatch preloads operands in `StepBus`.
 #[inline(always)]
-pub(crate) unsafe fn go_tlb(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+pub(crate) unsafe fn go_tlb(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     crate::counters::inc_op((*d).op as u8);
     #[cfg(feature = "counters")]
     unsafe {
@@ -1651,14 +1679,14 @@ unsafe fn sample_run_at(d: *const DInsn) {
 /// destination (0 if it wrote none), and `fa` is the value `d` itself received
 /// as its `fa`.
 #[inline(always)]
-unsafe fn advance(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, res: u64, fa: u64) -> u64 {
+unsafe fn advance(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, res: u64, fa: u64) -> u64 {
     go_tlb(chain, tlb, h, bus, d.add(1), res, fa)
 }
 
 /// A unit that writes no register, or one whose result is not forwarded: `fa`
 /// passes through as the result two units back.
 #[inline(never)]
-unsafe fn step_nop(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
+unsafe fn step_nop(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
     let nx = pre1(d);
     nx.run(chain, tlb, h, bus, fa, fa)
 }
@@ -1666,7 +1694,7 @@ unsafe fn step_nop(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, b
 /// `fence` with several host threads: a full barrier, so the order the guest asked for is
 /// the order other harts see.
 #[inline(never)]
-unsafe fn step_fence_mt(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
+unsafe fn step_fence_mt(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     let nx = pre1(d);
     nx.run(chain, tlb, h, bus, fa, fa)
@@ -1676,10 +1704,10 @@ unsafe fn step_fence_mt(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Ha
 /// decoded since this hart last looked, so stores this hart made through a stale flat
 /// store entry cannot leave their decoded blocks valid.
 #[inline(never)]
-unsafe fn step_fence_i_mt(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
+unsafe fn step_fence_i_mt(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    h.sync_code_marks(bus);
-    if chain_interrupted(h, bus) {
+    h.sync_code_marks(&*bus.get(h));
+    if chain_interrupted(h, &*bus.get(h)) {
         return stop_after(chain, h, d);
     }
     let nx = pre1(d);
@@ -1687,7 +1715,7 @@ unsafe fn step_fence_i_mt(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut 
 }
 
 /// Block terminator: the fall-through pc is `pc`.
-unsafe fn step_end(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_end(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let n = retired(h, d);
     finish_direct_to(chain, tlb, h, bus, d, n, pc_of(chain, h, d), fa, fb)
 }
@@ -1721,7 +1749,7 @@ unsafe fn stop_after(chain: Chain, h: &mut Hart, d: *const DInsn) -> u64 {
 /// Any instruction without a dedicated step, through the interpreter. It may
 /// be the last one, and then it has set the pc itself.
 #[inline(never)]
-pub(crate) unsafe fn step_generic(chain: Chain, _tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
+pub(crate) unsafe fn step_generic(chain: Chain, _tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
     crate::counters::inc_generic((*d).op as u8);
     let di = &*d;
     let pc = pc_of(chain, h, d);
@@ -1733,12 +1761,12 @@ pub(crate) unsafe fn step_generic(chain: Chain, _tlb: *mut crate::hart::FastTlb,
     let last = (*d.add(1)).op == Op::Empty;
     let start = h.chained;
     h.chained = chain.executed(h, retired(h, d));
-    let result = h.exec(bus, di, pc);
+    let result = h.exec(&mut *bus.get(h), di, pc);
     h.chained = start;
     if let Err(t) = result {
         return trap_out(chain, h, d, t);
     }
-    if chain_interrupted(h, bus) {
+    if chain_interrupted(h, &*bus.get(h)) {
         return chain.executed(h, retired(h, d) + 1);
     }
     if last {
@@ -1832,7 +1860,7 @@ pub(crate) unsafe fn cas_host(p: usize, word: bool, expect: u64, new: u64) -> bo
 /// per hart it is a host atomic. Anything else, a misaligned address included, takes the
 /// interpreter.
 #[inline(never)]
-unsafe fn step_amo(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_amo(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let di = &*d;
     let va = h.rx_u(di.rs1);
     let word = di.f == 2;
@@ -1841,7 +1869,7 @@ unsafe fn step_amo(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, b
     if e.tag == va & (!0xfffu64 | (n - 1)) {
         let p = va.wrapping_add(e.addend) as usize;
         let b = h.rx_u(di.rs2);
-        let old = if bus.mt.is_some() {
+        let old = if (*bus.get(h)).mt.is_some() {
             amo_host(p, word, di.imm, if word { b as u32 as i32 as i64 as u64 } else { b })
         } else if word {
             let old = host_read::<4>(p) as u32 as i32 as i64 as u64;
@@ -1861,7 +1889,7 @@ unsafe fn step_amo(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, b
 
 /// Load-reserved on a page the flat load table maps.
 #[inline(never)]
-unsafe fn step_lr(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_lr(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let di = &*d;
     let va = h.rx_u(di.rs1);
     let word = di.f == 2;
@@ -1871,7 +1899,7 @@ unsafe fn step_lr(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bu
         let p = va.wrapping_add(e.addend) as usize;
         let raw = if word { host_read::<4>(p) } else { host_read::<8>(p) };
         let v = if word { raw as u32 as i32 as i64 as u64 } else { raw };
-        h.reservation = Some((p - bus.ram.as_ptr() as usize) as u64 + RAM_BASE);
+        h.reservation = Some((p - (*bus.get(h)).ram.as_ptr() as usize) as u64 + RAM_BASE);
         h.reservation_val = raw;
         h.wx_u(di.rd, v);
         return advance(chain, tlb, h, bus, d, fa, fa);
@@ -1881,7 +1909,7 @@ unsafe fn step_lr(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bu
 
 /// Store-conditional on a page the flat store table maps.
 #[inline(never)]
-unsafe fn step_sc(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_sc(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let di = &*d;
     let va = h.rx_u(di.rs1);
     let word = di.f == 2;
@@ -1889,12 +1917,12 @@ unsafe fn step_sc(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bu
     let e = &*tlb.add(crate::hart::FTLB_SETS).add(ftlb_index(va));
     if e.tag == va & (!0xfffu64 | (n - 1)) {
         let p = va.wrapping_add(e.addend) as usize;
-        let pa = (p - bus.ram.as_ptr() as usize) as u64 + RAM_BASE;
+        let pa = (p - (*bus.get(h)).ram.as_ptr() as usize) as u64 + RAM_BASE;
         let mut ok = h.reservation == Some(pa);
         h.reservation = None;
         if ok {
             let b = h.rx_u(di.rs2);
-            if bus.mt.is_some() {
+            if (*bus.get(h)).mt.is_some() {
                 // Another hart may have written the word since `lr`: succeed only if it
                 // still holds what `lr` read.
                 ok = cas_host(p, word, h.reservation_val, b);
@@ -2092,9 +2120,9 @@ fn div_rem<const OP: u8>(a: u64, b: u64) -> u64 {
 /// `mulh`, `div`, `rem` and the like: a leaf step, so they no longer pay for the
 /// interpreter's call and its frame.
 #[inline(never)]
-unsafe fn step_muldiv<const OP: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_muldiv<const OP: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
     let nx = pre1(d);
-    let (rd, rs1, rs2, _) = operands(d, fb);
+    let (rd, rs1, rs2, _) = operands(d, bus.packed());
     let r = muldiv::<OP>(h.rx_u(rs1), h.rx_u(rs2));
     h.wx_u(rd, r);
     nx.run(chain, tlb, h, bus, fa, fa)
@@ -2165,7 +2193,7 @@ fn extend<const N: usize, const SIGNED: bool>(v: u64) -> u64 {
 #[inline(never)]
 unsafe fn load_slow<const N: usize, const SIGNED: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     va: u64,
     fa: u64,
@@ -2179,7 +2207,7 @@ unsafe fn load_slow<const N: usize, const SIGNED: bool>(chain: Chain, tlb: *mut 
         h.wx_u((*d).rd, r);
         return advance(chain, tlb, h, bus, d, r, fa);
     }
-    match h.load_general::<N>(bus, va) {
+    match h.load_general::<N>(&mut *bus.get(h), va).into_result() {
         Ok(v) => {
             let r = extend::<N, SIGNED>(v);
             h.wx_u((*d).rd, r);
@@ -2194,7 +2222,7 @@ unsafe fn load_slow<const N: usize, const SIGNED: bool>(chain: Chain, tlb: *mut 
 #[inline(never)]
 unsafe fn store_slow<const N: usize>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     va: u64,
     fa: u64,
@@ -2208,9 +2236,9 @@ unsafe fn store_slow<const N: usize>(chain: Chain, tlb: *mut crate::hart::FastTl
         host_write::<N>(va.wrapping_add(e.addend) as usize, v);
         return advance(chain, tlb, h, bus, d, fa, fa);
     }
-    match h.store_general::<N>(bus, va, v) {
-        Ok(()) => {
-            if chain_interrupted(h, bus) {
+    match h.store_general::<N>(&mut *bus.get(h), va, v).into_result() {
+        Ok(_) => {
+            if chain_interrupted(h, &*bus.get(h)) {
                 return stop_after(chain, h, d);
             }
             advance(chain, tlb, h, bus, d, fa, fa)
@@ -2224,13 +2252,13 @@ unsafe fn store_slow<const N: usize>(chain: Chain, tlb: *mut crate::hart::FastTl
 #[inline(never)]
 unsafe fn step_alu<const OP: u8, const SA: u8, const SB: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     let nx = pre1(d);
-    let (rd, rs1, rs2, _) = operands(d, fb);
+    let (rd, rs1, rs2, _) = operands(d, bus.packed());
     let x = operand::<SA>(h, rs1, fa, fb);
     let y = operand::<SB>(h, rs2, fa, fb);
     let r = alu::<OP>(x, y);
@@ -2243,13 +2271,13 @@ unsafe fn step_alu<const OP: u8, const SA: u8, const SB: u8>(chain: Chain, tlb: 
 #[inline(never)]
 unsafe fn step_alui<const OP: u8, const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     let nx = pre1(d);
-    let (rd, rs1, _, imm) = operands(d, fb);
+    let (rd, rs1, _, imm) = operands(d, bus.packed());
     let x = operand::<SA>(h, rs1, fa, fb);
     let r = alu::<OP>(x, imm as u64);
     h.set_x(rd, r);
@@ -2257,9 +2285,9 @@ unsafe fn step_alui<const OP: u8, const SA: u8>(chain: Chain, tlb: *mut crate::h
 }
 
 #[inline(never)]
-unsafe fn step_move<const WORD: bool, const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_move<const WORD: bool, const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let nx = pre1(d);
-    let (rd, rs1, _, _) = operands(d, fb);
+    let (rd, rs1, _, _) = operands(d, bus.packed());
     let value = operand::<SA>(h, rs1, fa, fb);
     let value = if WORD { sx32(value as u32) } else { value };
     h.set_x(rd, value);
@@ -2267,16 +2295,16 @@ unsafe fn step_move<const WORD: bool, const SA: u8>(chain: Chain, tlb: *mut crat
 }
 
 #[inline(never)]
-unsafe fn step_lui(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_lui(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
     let nx = pre1(d);
-    let (rd, _, _, imm) = operands(d, fb);
+    let (rd, _, _, imm) = operands(d, bus.packed());
     let v = imm as u64;
     h.set_x(rd, v);
     nx.run(chain, tlb, h, bus, v, fa)
 }
 
 #[inline(never)]
-unsafe fn step_auipc(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
+unsafe fn step_auipc(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, _fb: u64) -> u64 {
     let nx = pre1(d);
     let di = &*d;
     let v = pc_of(chain, h, d).wrapping_add(di.imm as u64);
@@ -2289,13 +2317,13 @@ unsafe fn step_auipc(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart,
 #[inline(never)]
 unsafe fn step_load<const N: usize, const SIGNED: bool, const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     let nx = pre1(d);
-    let (rd, rs1, _, imm) = operands(d, fb);
+    let (rd, rs1, _, imm) = operands(d, bus.packed());
     let va = operand::<SA>(h, rs1, fa, fb).wrapping_add(imm as u64);
     if let Some(v) = tlb_load::<N>(tlb, h, va) {
         crate::counters::inc(&crate::counters::FAST_LOAD_HIT);
@@ -2310,13 +2338,13 @@ unsafe fn step_load<const N: usize, const SIGNED: bool, const SA: u8>(chain: Cha
 #[inline(never)]
 unsafe fn step_store<const N: usize, const SA: u8, const SB: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     let nx = pre1(d);
-    let (_, rs1, rs2, imm) = operands(d, fb);
+    let (_, rs1, rs2, imm) = operands(d, bus.packed());
     let va = operand::<SA>(h, rs1, fa, fb).wrapping_add(imm as u64);
     let v = operand::<SB>(h, rs2, fa, fb);
     if tlb_store::<N>(tlb, h, va, v) {
@@ -2332,16 +2360,16 @@ unsafe fn step_store<const N: usize, const SA: u8, const SB: u8>(chain: Chain, t
 #[inline(never)]
 unsafe fn step_br<const OP: u8, const SA: u8, const SB: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
-    let di = &*d;
-    let a = operand::<SA>(h, di.rs1, fa, fb);
-    let b = operand::<SB>(h, di.rs2, fa, fb);
+    let (_, rs1, rs2, offset) = operands(d, bus.packed());
+    let a = operand::<SA>(h, rs1, fa, fb);
+    let b = operand::<SB>(h, rs2, fa, fb);
     if taken::<OP>(a, b) {
-        finish_direct_to(chain, tlb, h, bus, d, retired(h, d) + 1, chain.pc(h).wrapping_add(di.imm as i64 as u64), fa, fb)
+        finish_direct_to(chain, tlb, h, bus, d, dispatch::index(d, bus.packed()) + 1, chain.pc(h).wrapping_add_signed(i64::from(offset)), fa, fb)
     } else {
         // The branch ends the block, so the terminator follows it: leave through the
         // terminator's exit here instead of dispatching to it.
@@ -2353,26 +2381,26 @@ unsafe fn step_br<const OP: u8, const SA: u8, const SB: u8>(chain: Chain, tlb: *
 /// A conditional branch whose fall-through continues inside the block. Only the
 /// taken edge leaves it.
 #[inline(never)]
-unsafe fn step_br_flow<const OP: u8, const SA: u8, const SB: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
+unsafe fn step_br_flow<const OP: u8, const SA: u8, const SB: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     let nx = pre1(d);
-    let di = &*d;
-    let a = operand::<SA>(h, di.rs1, fa, fb);
-    let b = operand::<SB>(h, di.rs2, fa, fb);
+    let (_, rs1, rs2, offset) = operands(d, bus.packed());
+    let a = operand::<SA>(h, rs1, fa, fb);
+    let b = operand::<SB>(h, rs2, fa, fb);
     if taken::<OP>(a, b) {
-        finish_direct_to(chain, tlb, h, bus, d, retired(h, d) + 1, chain.pc(h).wrapping_add(di.imm as i64 as u64), fa, fb)
+        finish_direct_to(chain, tlb, h, bus, d, dispatch::index(d, bus.packed()) + 1, chain.pc(h).wrapping_add_signed(i64::from(offset)), fa, fb)
     } else {
         nx.run(chain, tlb, h, bus, fa, fa)
     }
 }
 
 #[inline(never)]
-unsafe fn step_jal(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_jal(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let di = &*d;
     let pc = pc_of(chain, h, d);
     h.wx_u(di.rd, pc.wrapping_add(di.len as u64));
@@ -2385,7 +2413,7 @@ unsafe fn step_jal(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, b
 /// `jal` with a known non-zero destination: writes the return address without
 /// testing the register number.
 #[inline(never)]
-unsafe fn step_jal_set(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_jal_set(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let di = &*d;
     let pc = pc_of(chain, h, d);
     h.set_x(di.rd, pc.wrapping_add(di.len as u64));
@@ -2397,14 +2425,14 @@ unsafe fn step_jal_set(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Har
 
 /// `jal x0, target`: a plain jump, no return address.
 #[inline(never)]
-unsafe fn step_jal_bare(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_jal_bare(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let di = &*d;
     finish_direct_to(chain, tlb, h, bus, d, retired(h, d) + 1, chain.pc(h).wrapping_add(di.imm as i64 as u64), fa, fb)
 }
 
 /// `jalr` with a known non-zero destination.
 #[inline(never)]
-unsafe fn step_jalr_set<const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_jalr_set<const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let di = &*d;
     let target = operand::<SA>(h, di.rs1, fa, fb).wrapping_add(di.imm as u64) & !1;
     h.set_x(di.rd, pc_of(chain, h, d).wrapping_add(di.len as u64));
@@ -2413,21 +2441,21 @@ unsafe fn step_jalr_set<const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastT
 
 /// A return through one of the ISA's two link registers.
 #[inline(never)]
-unsafe fn step_ret<const R: u8, const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_ret<const R: u8, const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let target = operand::<SA>(h, R, fa, fb) & !1;
     finish_ret(chain, tlb, h, bus, d, target)
 }
 
 /// `jalr x0, rs, off` without a return hint.
 #[inline(never)]
-unsafe fn step_jalr_bare<const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_jalr_bare<const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let di = &*d;
     let target = operand::<SA>(h, di.rs1, fa, fb).wrapping_add(di.imm as u64) & !1;
     finish_indirect_to(chain, tlb, h, bus, d, target)
 }
 
 #[inline(never)]
-unsafe fn step_jalr<const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+unsafe fn step_jalr<const SA: u8>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
     let di = &*d;
     let target = operand::<SA>(h, di.rs1, fa, fb).wrapping_add(di.imm as u64) & !1;
     h.wx_u(di.rd, pc_of(chain, h, d).wrapping_add(di.len as u64));
@@ -2549,8 +2577,7 @@ fn source(ops: &[DInsn], opaque: &[bool], i: usize, r: u8) -> u8 {
     if r == 0 {
         return ZERO;
     }
-    let depth = if PRELOAD_OPERANDS { 1 } else { 2 };
-    for (back, src) in [(1, FA), (2, FB)].into_iter().take(depth) {
+    for (back, src) in [(1, FA), (2, FB)] {
         if i >= back && ops[i - back].rd == r {
             let j = i - back;
             return if !opaque[j] && produces(ops[j].op) { src } else { MEM };
@@ -2665,7 +2692,7 @@ fn pcrel_jump(a: &DInsn, b: &DInsn) -> Step {
 
 #[inline(never)]
 unsafe fn step_pcrel_jump<const SAVE_BASE: bool, const LINK: bool, const CALL: bool>(
-    chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus,
+    chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus,
     d: *const DInsn, fa: u64, fb: u64,
 ) -> u64 {
     let a = &*d;
@@ -2689,7 +2716,7 @@ unsafe fn step_pcrel_jump<const SAVE_BASE: bool, const LINK: bool, const CALL: b
 
 /// A fused `lui`+`addi` (see `special_pair`): `rd` gets the constant in `imm`.
 #[inline(never)]
-unsafe fn step_const2(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, _fa: u64, _fb: u64) -> u64 {
+unsafe fn step_const2(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, _fa: u64, _fb: u64) -> u64 {
     let nx = pre2(d);
     let di = &*d;
     h.set_x(di.rd, di.imm as u64);
@@ -2698,7 +2725,7 @@ unsafe fn step_const2(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart
 
 /// A fused `auipc`+`addi`: `rd` gets the pc of the `auipc` plus the constant in `imm`.
 #[inline(never)]
-unsafe fn step_pcconst2(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, _fa: u64, _fb: u64) -> u64 {
+unsafe fn step_pcconst2(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, _fa: u64, _fb: u64) -> u64 {
     let nx = pre2(d);
     let di = &*d;
     let v = pc_of(chain, h, d).wrapping_add(di.imm as u64);
@@ -2708,7 +2735,7 @@ unsafe fn step_pcconst2(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Ha
 
 /// A fused `slli rd, rs, 32` + `srli rd, rd, 32`.
 #[inline(never)]
-unsafe fn step_zext2(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, _fa: u64, _fb: u64) -> u64 {
+unsafe fn step_zext2(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, _fa: u64, _fb: u64) -> u64 {
     let nx = pre2(d);
     let di = &*d;
     let v = h.rx_u(di.rs1) & 0xffff_ffff;
@@ -2727,10 +2754,26 @@ fn fuses(d: &DInsn) -> bool {
     d.rd != 0 || !(is_alu(d.op as u8) || is_load(d.op) || matches!(d.op, Op::Lui | Op::Auipc))
 }
 
+#[derive(Clone, Copy)]
+struct MemoryRun {
+    len: usize,
+    step: Step,
+    operands: u128,
+}
+
+impl MemoryRun {
+    fn install(self, ops: &[DInsn]) -> Step {
+        // Only a selected run owns the scratch words of both memory instructions.
+        ops[0].link.set(self.operands as usize);
+        ops[1].link.set((self.operands >> 64) as usize);
+        self.step
+    }
+}
+
 /// Adjacent loads or stores with the same base and width. Loads must not
 /// overwrite their address base before the run has finished. x0 loads retain
 /// their ordinary precise-fault path.
-fn memory_run(ops: &[DInsn], cooperative: bool) -> Option<(usize, Step)> {
+fn memory_run(ops: &[DInsn], cooperative: bool) -> Option<MemoryRun> {
     let a = ops.first()?;
     let (width, signed, store) = match a.op {
         Op::Ld => (8, false, false), Op::Lw => (4, true, false),
@@ -2742,7 +2785,9 @@ fn memory_run(ops: &[DInsn], cooperative: bool) -> Option<(usize, Step)> {
     };
     let (mut lo, mut hi) = (a.imm, a.imm);
     let mut n = 0;
-    for d in ops.iter().take(8) {
+    // Byte offsets need thirteen bits per lane. Two words fit seven of them.
+    let max_len = if width == 1 { 7 } else { 8 };
+    for d in ops.iter().take(max_len) {
         if d.op != a.op || d.rs1 != a.rs1
             || (!store && d.rd == 0)
             || d.imm.wrapping_sub(a.imm) & (width as i32 - 1) != 0
@@ -2770,12 +2815,12 @@ fn memory_run(ops: &[DInsn], cooperative: bool) -> Option<(usize, Step)> {
             }
         };
     }
-    let linear = if cooperative && width >= 4 {
-        linear_memory::plan(&ops[..n], width, signed, store)
-    } else {
-        None
-    };
-    let step = linear.unwrap_or_else(|| match (width, signed, store) {
+    if cooperative && width >= 4 {
+        if let Some((step, operands)) = linear_memory::plan(&ops[..n], width, signed, store) {
+            return Some(MemoryRun { len: n, step, operands: u128::from(operands) });
+        }
+    }
+    let step = match (width, signed, store) {
         (8, _, false) => pick_n!(8, false, false),
         (4, true, false) => pick_n!(4, true, false),
         (4, false, false) => pick_n!(4, false, false),
@@ -2787,42 +2832,55 @@ fn memory_run(ops: &[DInsn], cooperative: bool) -> Option<(usize, Step)> {
         (4, _, true) => pick_n!(4, false, true),
         (2, _, true) => pick_n!(2, false, true),
         _ => pick_n!(1, false, true),
-    });
-    // Memory instructions never use the direct-exit link. Keep the lowest
-    // displacement and the precomputed page-offset bound there instead.
+    };
+    // Lowest displacement and page bound, then each lane's register and
+    // width-scaled displacement. The scalar instructions remain available on a miss.
     let limit = (4096 - width - (hi as i64 - lo as i64) as usize) / width;
-    a.link.set((limit << 32) | lo as u32 as usize);
-    Some((n, step))
+    let mut operands = u128::from(i16::try_from(lo).ok()? as u16) | (limit as u128) << 16;
+    let lane_bits = 13 - width.trailing_zeros() as usize;
+    for (i, d) in ops[..n].iter().enumerate() {
+        let reg = if store { d.rs2 } else { d.rd };
+        let displacement = (d.imm - lo) as u128 / width as u128;
+        operands |= (u128::from(reg) | displacement << 5) << (28 + i * lane_bits);
+    }
+    Some(MemoryRun { len: n, step, operands })
 }
 
 #[inline(never)]
 unsafe fn step_memory_run<const N: usize, const W: usize, const SIGNED: bool, const STORE: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
-    h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64,
+    h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64,
 ) -> u64 {
     let nx = match N {
         2 => pre2(d), 3 => pre3(d), 4 => pre4(d), 5 => pre5(d),
         6 => pre6(d), 7 => pre7(d), _ => pre8(d),
     };
-    let metadata = (*d).link.get();
-    let base = h.rx_u((*d).rs1);
-    let va = base.wrapping_add(metadata as u32 as i32 as i64 as u64);
+    let header = (*d).link.get();
+    let (_, rs1, _, _) = operands(d, bus.packed());
+    let va = h.rx_u(rs1).wrapping_add_signed(i64::from(header as i16));
     let table = if STORE { tlb.add(crate::hart::FTLB_SETS) } else { tlb };
     let e = tlb_entry(table, va);
     // Rotate the alignment bits to the top: one unsigned comparison proves
     // alignment, a matching page, and room for the entire run in that page.
     let delta = va.wrapping_sub(e.tag).rotate_right(W.trailing_zeros());
-    if e.tag != u64::MAX && delta <= (metadata >> 32) as u64 {
-        let host_base = base.wrapping_add(e.addend);
+    if e.tag != u64::MAX && delta <= ((header >> 16) & 0xfff) as u64 {
+        let lane_bits = 13 - W.trailing_zeros() as usize;
+        let mut packed = header as u128;
+        if 28 + lane_bits * N > 64 {
+            packed |= ((*d.add(1)).link.get() as u128) << 64;
+        }
+        let host_base = va.wrapping_add(e.addend) as usize;
         let mut last = 0;
         let mut previous = 0;
         for k in 0..N {
-            let di = &*d.add(k);
-            let host = host_base.wrapping_add(di.imm as i64 as u64) as usize;
+            let lane = (packed >> (28 + k * lane_bits)) as usize;
+            let reg = (lane & 31) as u8;
+            let displacement = (lane >> 5) & (255 / W);
+            let host = host_base + displacement * W;
             if STORE {
-                host_write::<W>(host, h.rx_u(di.rs2));
+                host_write::<W>(host, h.rx_u(reg));
             } else {
                 let value = extend::<W, SIGNED>(host_read::<W>(host));
-                h.set_x(di.rd, value);
+                h.set_x(reg, value);
                 previous = last;
                 last = value;
             }
@@ -2913,7 +2971,7 @@ unsafe fn access_mixed<const KIND: u8, const STORE: bool>(h: &mut Hart, d: &DIns
 
 #[inline(never)]
 unsafe fn step_mixed_memory<const A: u8, const B: u8, const STORE_A: bool, const STORE_B: bool>(
-    chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus,
+    chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus,
     d: *const DInsn, fa: u64, fb: u64,
 ) -> u64 {
     let next = pre2(d);
@@ -3156,8 +3214,9 @@ mod memory_run_tests {
                             d.imm = (slot * width) as i32; d.len = 4; d.off = (k * 4) as i32;
                             d
                         }).collect();
-                        let (len, step) = memory_run(&ops, true).unwrap();
-                        assert_eq!(len, n);
+                        let run = memory_run(&ops, true).unwrap();
+                        assert_eq!(run.len, n.min(if width == 1 { 7 } else { 8 }));
+                        let step = run.install(&ops);
                         let mut end = DInsn::EMPTY; end.off = n as i32 * 4;
                         ops.push(end);
                         Hart::steps_for_test(&mut ops);
@@ -3173,8 +3232,8 @@ mod memory_run_tests {
                                 h.ftlb_fill(bus, base, base, true);
                             }
                         }
-                        let na = unsafe { invoke(step, Chain::from_hart(&a), a.ltlb_cur, &mut a, &mut ba, ops.as_ptr(), 0, 0) };
-                        let nb = unsafe { invoke(ops[0].step.unwrap(), Chain::from_hart(&b), b.ltlb_cur, &mut b, &mut bb, ops.as_ptr(), 0, 0) };
+                        let na = unsafe { crate::block::invoke_test(step, &mut a, &mut ba, ops.as_ptr()) };
+                        let nb = unsafe { crate::block::invoke_test(ops[0].step.unwrap(), &mut b, &mut bb, ops.as_ptr()) };
                         assert_eq!(a.x, b.x, "{op:?} n={n} base={base:#x} cached={cached}");
                         assert_eq!((a.pc, a.mepc, a.mcause, a.mtval, na), (b.pc, b.mepc, b.mcause, b.mtval, nb));
                         assert_eq!(ba.ram, bb.ram, "{op:?} n={n} base={base:#x}");
@@ -3213,7 +3272,7 @@ mod memory_run_tests {
                 hart.x[4] = base;
                 hart.ftlb_fill(&bus, base - 3, base - 3, false);
                 hart.ftlb_fill(&bus, base, base, false);
-                let n = unsafe { invoke(step, Chain::from_hart(&hart), hart.ltlb_cur, &mut hart, &mut bus, ops.as_ptr(), 0, 0) };
+                let n = unsafe { crate::block::invoke_test(step, &mut hart, &mut bus, ops.as_ptr()) };
                 assert_eq!(n, 2);
                 assert_eq!(hart.x[5], (-111i64) as u64);
                 if base == RAM_BASE + 8192 {
@@ -3240,7 +3299,7 @@ mod memory_run_tests {
         let end = RAM_BASE + 4096;
         hart.block_pc = RAM_BASE;
         hart.x[3] = end - 8;
-        let n = unsafe { invoke(step, Chain::from_hart(&hart), hart.ltlb_cur, &mut hart, &mut bus, ops.as_ptr(), 0, 0) };
+        let n = unsafe { crate::block::invoke_test(step, &mut hart, &mut bus, ops.as_ptr()) };
         assert_eq!((n, hart.x[4], hart.mepc, hart.mcause, hart.mtval), (2, end, RAM_BASE + 4, EXC_LOAD_ACCESS, end));
     }
 
@@ -3280,8 +3339,8 @@ mod memory_run_tests {
                                         hart.ftlb_fill(mem, address, address, true);
                                     }
                                 }
-                                let n = unsafe { invoke(step, Chain::from_hart(&h), h.ltlb_cur, &mut h, &mut bus, ops.as_ptr(), 0, 0) };
-                                let nr = unsafe { invoke(ops[0].step.unwrap(), Chain::from_hart(&r), r.ltlb_cur, &mut r, &mut rb, ops.as_ptr(), 0, 0) };
+                                let n = unsafe { crate::block::invoke_test(step, &mut h, &mut bus, ops.as_ptr()) };
+                                let nr = unsafe { crate::block::invoke_test(ops[0].step.unwrap(), &mut r, &mut rb, ops.as_ptr()) };
                                 assert_eq!(h.x, r.x, "{op:?} {jump:?} rd={rd} forward={forwarding}");
                                 assert_eq!((h.pc, h.mepc, h.mcause, h.mtval, h.ras_sp, n),
                                     (r.pc, r.mepc, r.mcause, r.mtval, r.ras_sp, nr));
@@ -3319,8 +3378,8 @@ mod memory_run_tests {
                             hart.block_pc = hart.pc; hart.break_chain();
                         }
                         let step = pcrel_jump(&ops[0], &ops[1]);
-                        let n = unsafe { invoke(step, Chain::from_hart(&h), h.ltlb_cur, &mut h, &mut bus, ops.as_ptr(), 0, 0) };
-                        let nr = unsafe { invoke(ops[0].step.unwrap(), Chain::from_hart(&r), r.ltlb_cur, &mut r, &mut rb, ops.as_ptr(), 0, 0) };
+                        let n = unsafe { crate::block::invoke_test(step, &mut h, &mut bus, ops.as_ptr()) };
+                        let nr = unsafe { crate::block::invoke_test(ops[0].step.unwrap(), &mut r, &mut rb, ops.as_ptr()) };
                         assert_eq!(h.x, r.x);
                         assert_eq!((h.pc, h.ras_sp, n), (r.pc, r.ras_sp, nr));
                     }

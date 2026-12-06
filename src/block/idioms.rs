@@ -1,7 +1,7 @@
 //! Statically compiled handlers for algebraic relationships in decoded operands.
 
 use super::{finish_jalr_to, invoke, muldiv, operands, pc_of, pre2, pre3, spec_load, spec_store, sx32, Chain, STEPS};
-use crate::bus::Bus;
+use crate::block::StepBus;
 use crate::hart::{FastTlb, Hart};
 use crate::insn::{DInsn, Op, Step};
 
@@ -25,11 +25,11 @@ pub(super) fn integer_result_pair(a: &DInsn, b: &DInsn) -> Option<Step> {
 
 #[inline(never)]
 unsafe fn divide_pair<const OP: u8, const WORD: bool>(
-    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: &mut Bus,
-    d: *const DInsn, _fa: u64, packed: u64,
+    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: StepBus,
+    d: *const DInsn, _fa: u64, _fb: u64,
 ) -> u64 {
     let next = pre2(d);
-    let (rd, rs1, rs2, _) = operands(d, packed);
+    let (rd, rs1, rs2, _) = operands(d, bus.packed());
     let (a, b) = (h.rx_u(rs1), h.rx_u(rs2));
     let quotient = muldiv::<OP>(a, b);
     // This also gives the mandated dividend on divide by zero and zero on
@@ -43,11 +43,11 @@ unsafe fn divide_pair<const OP: u8, const WORD: bool>(
 
 #[inline(never)]
 unsafe fn multiply_pair<const OP: u8>(
-    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: &mut Bus,
-    d: *const DInsn, _fa: u64, packed: u64,
+    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: StepBus,
+    d: *const DInsn, _fa: u64, _fb: u64,
 ) -> u64 {
     let next = pre2(d);
-    let (rd, rs1, rs2, _) = operands(d, packed);
+    let (rd, rs1, rs2, _) = operands(d, bus.packed());
     let (a, b) = (h.rx_u(rs1), h.rx_u(rs2));
     let high = muldiv::<OP>(a, b);
     let low = a.wrapping_mul(b);
@@ -60,7 +60,91 @@ pub(super) fn triple(a: &DInsn, b: &DInsn, c: &DInsn) -> Option<Step> {
     if a.op == Op::Auipc && c.op == Op::Jalr {
         return load_jump(a, b, c);
     }
-    rotate(a, b, c)
+    scaled_load(a, b, c).or_else(|| rotate(a, b, c))
+}
+
+/// A scaled index immediately overwritten by its sum with a base register.
+fn scaled_operand(shift: &DInsn, add: &DInsn) -> Option<u8> {
+    if shift.op != Op::Slli || add.op != Op::Add || shift.rd == 0 || shift.rd != add.rd {
+        return None;
+    }
+    match (add.rs1 == shift.rd, add.rs2 == shift.rd) {
+        (true, false) => Some(add.rs2),
+        (false, true) => Some(add.rs1),
+        _ => None,
+    }
+}
+
+macro_rules! scaled_steps {
+    ($amount:expr, $handler:ident $(, $arg:expr)*) => {
+        match $amount {
+            1 => Some($handler::<1 $(, $arg)*> as Step),
+            2 => Some($handler::<2 $(, $arg)*> as Step),
+            3 => Some($handler::<3 $(, $arg)*> as Step),
+            4 => Some($handler::<4 $(, $arg)*> as Step),
+            5 => Some($handler::<5 $(, $arg)*> as Step),
+            6 => Some($handler::<6 $(, $arg)*> as Step),
+            _ => None,
+        }
+    };
+}
+
+pub(super) fn scaled_add(shift: &DInsn, add: &DInsn) -> Option<Step> {
+    let base = scaled_operand(shift, add)?;
+    let step = scaled_steps!(shift.imm, step_scaled_add)?;
+    shift.link.set(usize::from(base));
+    Some(step)
+}
+
+fn scaled_load(shift: &DInsn, add: &DInsn, load: &DInsn) -> Option<Step> {
+    let base = scaled_operand(shift, add)?;
+    if load.rd != add.rd || load.rs1 != add.rd {
+        return None;
+    }
+    let step = match load.op {
+        Op::Ld => scaled_steps!(shift.imm, step_scaled_load, 8, false),
+        Op::Lw => scaled_steps!(shift.imm, step_scaled_load, 4, true),
+        Op::Lwu => scaled_steps!(shift.imm, step_scaled_load, 4, false),
+        Op::Lh => scaled_steps!(shift.imm, step_scaled_load, 2, true),
+        Op::Lhu => scaled_steps!(shift.imm, step_scaled_load, 2, false),
+        Op::Lb => scaled_steps!(shift.imm, step_scaled_load, 1, true),
+        Op::Lbu => scaled_steps!(shift.imm, step_scaled_load, 1, false),
+        _ => None,
+    }?;
+    shift.link.set((load.imm as u32 as usize) << 32 | usize::from(base));
+    Some(step)
+}
+
+#[inline(never)]
+unsafe fn step_scaled_add<const SHIFT: u32>(
+    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: StepBus,
+    d: *const DInsn, _fa: u64, _fb: u64,
+) -> u64 {
+    let next = pre2(d);
+    let (rd, index, _, _) = operands(d, bus.packed());
+    let base = h.rx_u((*d).link.get() as u8);
+    let result = base.wrapping_add(h.rx_u(index) << SHIFT);
+    h.set_x(rd, result);
+    next.run(chain, tlb, h, bus, result, 0)
+}
+
+#[inline(never)]
+unsafe fn step_scaled_load<const SHIFT: u32, const W: usize, const SIGNED: bool>(
+    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: StepBus,
+    d: *const DInsn, fa: u64, fb: u64,
+) -> u64 {
+    let next = pre3(d);
+    let (rd, index, _, _) = operands(d, bus.packed());
+    let metadata = (*d).link.get();
+    let base = h.rx_u(metadata as u8);
+    let address = base.wrapping_add(h.rx_u(index) << SHIFT);
+    let va = address.wrapping_add_signed(i64::from((metadata >> 32) as i32));
+    let Some(value) = spec_load::<W, SIGNED>(tlb, h, bus, va) else {
+        // The shift and addition must become visible before any faulting load.
+        return invoke(STEPS[Op::Slli as usize], chain, tlb, h, bus, d, fa, fb);
+    };
+    h.set_x(rd, value);
+    next.run(chain, tlb, h, bus, value, 0)
 }
 
 /// Fold a computed base and a following displacement. A failed probe runs
@@ -129,7 +213,7 @@ unsafe fn load_at<const W: usize, const SIGNED: bool, const PC: bool, const SAVE
     chain: Chain,
     tlb: *mut FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
@@ -157,7 +241,7 @@ unsafe fn store_at<const W: usize, const PC: bool>(
     chain: Chain,
     tlb: *mut FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
@@ -214,7 +298,7 @@ unsafe fn step_load_jump<
     chain: Chain,
     tlb: *mut FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
@@ -289,7 +373,7 @@ unsafe fn step_rotate<const LEFT: bool, const WORD: bool, const KEEP_FIRST: bool
     chain: Chain,
     tlb: *mut FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     _fa: u64,
     _fb: u64,

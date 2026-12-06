@@ -5,7 +5,7 @@ use super::{
     operands, pc_of, pre2, pre3, pre4, produces, ras_push_at, retired, taken, tlb_entry, tlb_load,
     tlb_store, Chain, STEPS,
 };
-use crate::bus::Bus;
+use crate::block::StepBus;
 use crate::hart::{FastTlb, Hart, FTLB_SETS};
 use crate::insn::{DInsn, Op, Step};
 
@@ -146,7 +146,7 @@ unsafe fn step_pair<const A: u8, const B: u8, const FORWARD: bool>(
     chain: Chain,
     tlb: *mut crate::hart::FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
@@ -156,12 +156,12 @@ unsafe fn step_pair<const A: u8, const B: u8, const FORWARD: bool>(
     crate::counters::inc_op(A);
     crate::counters::inc_op(B);
     if !FORWARD && memory_width(A) != 0 && memory_width(B) != 0 {
-        if let Some((a, b)) = independent_memory::<A, B>(tlb, h, d, fb) {
+        if let Some((a, b)) = independent_memory::<A, B>(tlb, h, d, bus.packed()) {
             return nx.run(chain, tlb, h, bus, b, a);
         }
         return invoke(STEPS[A as usize], chain, tlb, h, bus, d, fa, fb);
     }
-    let Some(a) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(fb)) else {
+    let Some(a) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(bus.packed())) else {
         return invoke(STEPS[A as usize], chain, tlb, h, bus, d, fa, fb);
     };
     let d2 = d.add(1);
@@ -300,7 +300,7 @@ fn gap_step<const A: u8, const C: u8>(op: Op) -> Option<Step> {
 
 #[inline(never)]
 unsafe fn step_memory_with_gap<const A: u8, const B: u8, const C: u8>(
-    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: &mut Bus,
+    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: StepBus,
     d: *const DInsn, fa: u64, fb: u64,
 ) -> u64 {
     let next = pre3(d);
@@ -330,13 +330,13 @@ unsafe fn step_overwrite<const A: u8, const B: u8>(
     chain: Chain,
     tlb: *mut crate::hart::FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     let next = pre2(d);
-    let Some(a) = try_fast_input::<A, false, false>(chain, tlb, h, d, 0, Some(fb)) else {
+    let Some(a) = try_fast_input::<A, false, false>(chain, tlb, h, d, 0, Some(bus.packed())) else {
         return invoke(STEPS[A as usize], chain, tlb, h, bus, d, fa, fb);
     };
     let d2 = d.add(1);
@@ -354,14 +354,14 @@ unsafe fn step_triple<const A: u8, const B: u8, const C: u8, const AB: bool, con
     chain: Chain,
     tlb: *mut crate::hart::FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     let nx = pre3(d);
     crate::counters::inc(&crate::counters::PAIRS);
-    let Some(a) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(fb)) else {
+    let Some(a) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(bus.packed())) else {
         return invoke(STEPS[A as usize], chain, tlb, h, bus, d, fa, fb);
     };
     let d2 = d.add(1);
@@ -382,14 +382,14 @@ unsafe fn step_quad<const A: u8, const B: u8, const C: u8, const D: u8>(
     chain: Chain,
     tlb: *mut crate::hart::FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     let nx = pre4(d);
     crate::counters::inc(&crate::counters::PAIRS);
-    let Some(a) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(fb)) else {
+    let Some(a) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(bus.packed())) else {
         return invoke(STEPS[A as usize], chain, tlb, h, bus, d, fa, fb);
     };
     let d2 = d.add(1);
@@ -417,14 +417,14 @@ unsafe fn step_xbr<const A: u8, const OP: u8, const XF: u8>(
     chain: Chain,
     tlb: *mut crate::hart::FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     let nx = pre2(d);
     crate::counters::inc(&crate::counters::PAIRS);
-    let Some(r) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(fb)) else {
+    let Some(r) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(bus.packed())) else {
         return invoke(STEPS[A as usize], chain, tlb, h, bus, d, fa, fb);
     };
     let d2 = d.add(1);
@@ -463,12 +463,12 @@ unsafe fn step_xjump<const A: u8, const INDIRECT: bool, const FORWARD: bool>(
     chain: Chain,
     tlb: *mut crate::hart::FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
-    let Some(value) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(fb)) else {
+    let Some(value) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(bus.packed())) else {
         return invoke(STEPS[A as usize], chain, tlb, h, bus, d, fa, fb);
     };
     let j = d.add(1);
@@ -646,11 +646,11 @@ pub(super) fn forward_store(a: &DInsn, b: &DInsn) -> Option<Step> {
 
 #[inline(never)]
 unsafe fn step_forward_store<const A: u8, const B: u8, const N: usize, const BASE: bool>(
-    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: &mut Bus,
+    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: StepBus,
     d: *const DInsn, fa: u64, fb: u64,
 ) -> u64 {
     let next = pre2(d);
-    let Some(value) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(fb)) else {
+    let Some(value) = try_fast_input::<A, false, true>(chain, tlb, h, d, 0, Some(bus.packed())) else {
         return invoke(STEPS[A as usize], chain, tlb, h, bus, d, fa, fb);
     };
     let store = &*d.add(1);
@@ -734,11 +734,11 @@ pub(super) fn triple_step(a: &DInsn, b: &DInsn, c: &DInsn) -> Option<Step> {
 /// registers and materialize only the value visible at a possible fault.
 #[inline(never)]
 unsafe fn overwrite_triple<const A: u8, const B: u8, const C: u8>(
-    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: &mut Bus,
+    chain: Chain, tlb: *mut FastTlb, h: &mut Hart, bus: StepBus,
     d: *const DInsn, fa: u64, fb: u64,
 ) -> u64 {
     let next = pre3(d);
-    let Some(a) = try_fast_input::<A, false, false>(chain, tlb, h, d, 0, Some(fb)) else {
+    let Some(a) = try_fast_input::<A, false, false>(chain, tlb, h, d, 0, Some(bus.packed())) else {
         return invoke(STEPS[A as usize], chain, tlb, h, bus, d, fa, fb);
     };
     let second = d.add(1);

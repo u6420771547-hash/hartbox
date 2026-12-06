@@ -970,7 +970,7 @@ mod tests {
         hart.ftlb_fill(&bus, alias, RAM_BASE + 0x4000, true);
         bus.mark_code(pa, 4, 0);
         hart.sync_code_marks(&bus);
-        hart.store_general::<4>(&mut bus, pa, 0x0010_0073).unwrap();
+        hart.store_general::<4>(&mut bus, pa, 0x0010_0073).into_result().unwrap();
         assert_eq!(bus.code_generation(3), 1);
         hart.ftlb_fill(&bus, alias, RAM_BASE + 0x4000, true);
         hart.sfence_vma(Some(pa), None);

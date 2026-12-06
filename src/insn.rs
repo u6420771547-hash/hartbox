@@ -8,8 +8,7 @@
 
 use std::cell::Cell;
 
-use crate::block::Chain;
-use crate::bus::Bus;
+use crate::block::{Chain, StepBus};
 use crate::hart::Hart;
 
 /// Operation kind. `Empty` (zero) marks a slot in the decode cache that has
@@ -123,14 +122,15 @@ pub enum Op {
 /// * `len` — 4 or 2 bytes.
 /// * `imm` — sign-extended immediate; CSR address for `Csr`; funct5 for
 ///   `Amo`; `funct5 | fmt << 5` for `Fp`; the raw encoding for `Illegal`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 #[repr(C)]
 pub struct DInsn {
     // These fields and the handler pointer form the first 16 bytes.
     pub rd: u8,
     pub rs1: u8,
     pub rs2: u8,
-    pub rs3: u8,
+    /// Index within the block, used to account for retired instructions.
+    pub index: u8,
     pub imm: i32,
     /// The block-engine step that runs this instruction. Set when the block is
     /// built (see `block.rs`); decoding leaves it empty.
@@ -138,26 +138,31 @@ pub struct DInsn {
     pub op: Op,
     pub f: u8,
     pub len: u8,
-    /// Index of this instruction in its block, filled in when the block is
-    /// built. It lets a block exit count retired instructions with one load
-    /// instead of dividing a pointer difference by the instruction size.
-    pub index: u8,
+    pub rs3: u8,
     /// Offset of this instruction's pc from the start of its block (the terminator
     /// holds the offset of the fall-through pc). Steps add it to the current
     /// block's virtual PC, carried in an argument on ARM64.
     pub off: i32,
-    /// Cache for a fixed exit: zero while unresolved, a direct pointer for a
+    /// Cache for a fixed exit: `UNRESOLVED_LINK` until filled, a direct pointer for a
     /// same-page successor, or a tagged pointer to a checked link slot.
     /// Fused memory operations and PC-relative jumps also store metadata here.
     pub link: Cell<usize>,
 }
 
 /// Runs one threaded unit with the active load TLB, hart, bus, instruction,
-/// and a forwarded result. The last argument holds either another result or
-/// the preloaded operands. `Chain` carries the block PC and budget in registers
+/// and two forwarded results. `StepBus` carries the bus or preloaded operands.
+/// `Chain` carries the block PC and budget in registers
 /// on ARM64 and uses hart fields on other targets to fit six integer arguments.
 /// Returns the instruction count accounted for by the complete chain.
-pub type Step = unsafe fn(Chain, *mut crate::hart::FastTlb, &mut Hart, &mut Bus, *const DInsn, u64, u64) -> u64;
+pub type Step = unsafe fn(Chain, *mut crate::hart::FastTlb, &mut Hart, StepBus, *const DInsn, u64, u64) -> u64;
+
+pub(crate) const UNRESOLVED_LINK: usize = 1;
+
+impl Default for DInsn {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
 
 impl DInsn {
     pub const EMPTY: DInsn = DInsn {
@@ -172,27 +177,27 @@ impl DInsn {
         imm: 0,
         off: 0,
         step: None,
-        link: Cell::new(0),
+        link: Cell::new(UNRESOLVED_LINK),
     };
 
     #[inline(always)]
     fn new(op: Op, rd: u8, rs1: u8, rs2: u8, f: u8, imm: i64) -> DInsn {
-        DInsn { op, rd, rs1, rs2, rs3: 0, f, len: 4, index: 0, imm: imm as i32, off: 0, step: None, link: Cell::new(0) }
+        DInsn { op, rd, rs1, rs2, rs3: 0, f, len: 4, index: 0, imm: imm as i32, off: 0, step: None, link: Cell::new(UNRESOLVED_LINK) }
     }
 
     #[inline(always)]
     fn illegal(raw: u32) -> DInsn {
-        DInsn { op: Op::Illegal, rd: 0, rs1: 0, rs2: 0, rs3: 0, f: 0, len: 4, index: 0, imm: raw as i32, off: 0, step: None, link: Cell::new(0) }
+        DInsn { op: Op::Illegal, rd: 0, rs1: 0, rs2: 0, rs3: 0, f: 0, len: 4, index: 0, imm: raw as i32, off: 0, step: None, link: Cell::new(UNRESOLVED_LINK) }
     }
 
     #[inline(always)]
     const fn c(op: Op, rd: u8, rs1: u8, rs2: u8, imm: i64) -> DInsn {
-        DInsn { op, rd, rs1, rs2, rs3: 0, f: 0, len: 2, index: 0, imm: imm as i32, off: 0, step: None, link: Cell::new(0) }
+        DInsn { op, rd, rs1, rs2, rs3: 0, f: 0, len: 2, index: 0, imm: imm as i32, off: 0, step: None, link: Cell::new(UNRESOLVED_LINK) }
     }
 
     #[inline(always)]
     const fn c_illegal(raw: u16) -> DInsn {
-        DInsn { op: Op::Illegal, rd: 0, rs1: 0, rs2: 0, rs3: 0, f: 0, len: 2, index: 0, imm: raw as i32, off: 0, step: None, link: Cell::new(0) }
+        DInsn { op: Op::Illegal, rd: 0, rs1: 0, rs2: 0, rs3: 0, f: 0, len: 2, index: 0, imm: raw as i32, off: 0, step: None, link: Cell::new(UNRESOLVED_LINK) }
     }
 }
 
@@ -497,7 +502,7 @@ pub fn decode32(w: u32) -> DInsn {
                 0x4b => Op::Fnmsub,
                 _ => Op::Fnmadd,
             };
-            DInsn { op, rd, rs1, rs2, rs3: (w >> 27) as u8 & 31, f: f3, len: 4, index: 0, imm: fmt as i32, off: 0, step: None, link: Cell::new(0) }
+            DInsn { op, rd, rs1, rs2, rs3: (w >> 27) as u8 & 31, f: f3, len: 4, imm: fmt as i32, ..DInsn::EMPTY }
         }
         0x53 => {
             let fmt = f7 & 3;

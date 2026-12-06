@@ -4,11 +4,11 @@ use super::{
     extend, host_read, host_write, invoke, pre2, pre3, pre4, pre5, pre6, pre7, pre8, tlb_entry, Chain,
     STEPS,
 };
-use crate::bus::Bus;
+use crate::block::StepBus;
 use crate::hart::{FastTlb, Hart, FTLB_SETS};
 use crate::insn::{DInsn, Step};
 
-pub(super) fn plan(ops: &[DInsn], width: usize, signed: bool, store: bool) -> Option<Step> {
+pub(super) fn plan(ops: &[DInsn], width: usize, signed: bool, store: bool) -> Option<(Step, u64)> {
     let stride = ops[1].imm - ops[0].imm;
     if stride.unsigned_abs() as usize != width
         || !ops
@@ -18,6 +18,14 @@ pub(super) fn plan(ops: &[DInsn], width: usize, signed: bool, store: bool) -> Op
         return None;
     }
     let len = ops.len();
+    let start = i16::try_from(ops[0].imm.min(ops[len - 1].imm)).ok()?;
+    // The aligned, consecutive addresses are implicit. Pack their register
+    // numbers in program order so neither lane needs another decode load.
+    let mut operands = u64::from(start as u16);
+    for (i, d) in ops.iter().enumerate() {
+        let reg = if store { d.rs2 } else { d.rd };
+        operands |= u64::from(reg) << (16 + 5 * i);
+    }
     macro_rules! select {
         ($width:literal, $signed:literal, $store:literal, $reverse:literal) => {
             match len {
@@ -38,14 +46,15 @@ pub(super) fn plan(ops: &[DInsn], width: usize, signed: bool, store: bool) -> Op
             }
         };
     }
-    Some(match (width, signed, store) {
+    let step = match (width, signed, store) {
         (4, false, false) => select!(4, false, false),
         (4, true, false) => select!(4, true, false),
         (4, _, true) => select!(4, false, true),
         (8, _, false) => select!(8, false, false),
         (8, _, true) => select!(8, false, true),
         _ => unreachable!(),
-    })
+    };
+    Some((step, operands))
 }
 
 #[inline(never)]
@@ -59,7 +68,7 @@ unsafe fn step<
     chain: Chain,
     tlb: *mut FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
@@ -74,9 +83,8 @@ unsafe fn step<
         _ => pre8(d),
     };
     let first = &*d;
-    let va = h
-        .rx_u(first.rs1)
-        .wrapping_add_signed(i64::from(first.link.get() as i32));
+    let metadata = first.link.get() as u64;
+    let va = h.rx_u(first.rs1).wrapping_add_signed(i64::from(metadata as i16));
     let table = if STORE { tlb.add(FTLB_SETS) } else { tlb };
     let entry = tlb_entry(table, va);
     let delta = va.wrapping_sub(entry.tag).rotate_right(W.trailing_zeros());
@@ -87,32 +95,30 @@ unsafe fn step<
     // One checked RAM translation covers the whole run. The planner selects
     // this handler only when the guest is running on one host thread.
     let base = va.wrapping_add(entry.addend) as usize;
+    let reg = |i| ((metadata >> (16 + 5 * i)) & 31u64) as u8;
     let mut previous = 0;
     let mut last = 0;
     for i in (0..N - 1).step_by(2) {
         let host = base + W * if REVERSE { N - i - 2 } else { i };
-        let a = &*d.add(i);
-        let b = &*d.add(i + 1);
         if STORE {
-            let (a, b) = (h.rx_u(a.rs2), h.rx_u(b.rs2));
+            let (a, b) = (h.rx_u(reg(i)), h.rx_u(reg(i + 1)));
             let (lo, hi) = if REVERSE { (b, a) } else { (a, b) };
             store_pair::<W>(host, lo, hi);
         } else {
             let (lo, hi) = load_pair::<W, SIGNED>(host);
             (previous, last) = if REVERSE { (hi, lo) } else { (lo, hi) };
-            h.set_x(a.rd, previous);
-            h.set_x(b.rd, last);
+            h.set_x(reg(i), previous);
+            h.set_x(reg(i + 1), last);
         }
     }
     if N % 2 != 0 {
         let host = base + if REVERSE { 0 } else { (N - 1) * W };
-        let tail = &*d.add(N - 1);
         if STORE {
-            host_write::<W>(host, h.rx_u(tail.rs2));
+            host_write::<W>(host, h.rx_u(reg(N - 1)));
         } else {
             previous = last;
             last = extend::<W, SIGNED>(host_read::<W>(host));
-            h.set_x(tail.rd, last);
+            h.set_x(reg(N - 1), last);
         }
     }
     next.run(chain, tlb, h, bus, last, previous)

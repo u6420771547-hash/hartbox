@@ -54,6 +54,9 @@ pub struct Hart {
     /// link stamp (see `block::BEntry`). `finish` probes it when a block's own link
     /// slots miss, so an indirect jump with many targets stays in the chain.
     pub(crate) bcache_ptr: *mut crate::block::BEntry,
+    /// Bus borrowed by the active native dispatch chain.
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters")))]
+    pub(crate) step_bus: *mut Bus,
     /// `Bus::code_marks` as of the last time this hart looked (see `sync_code_marks`).
     pub(crate) seen_code_marks: u32,
     /// One bit per RAM page that a flat store TLB entry may map (set when an entry is
@@ -302,6 +305,8 @@ impl Hart {
             ltlb_cur: std::ptr::null_mut(),
             stlb_cur: std::ptr::null_mut(),
             bcache_ptr: std::ptr::null_mut(),
+            #[cfg(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters")))]
+            step_bus: std::ptr::null_mut(),
             seen_code_marks: 0,
             stlb_pages: Vec::new(),
             stlb_slots: Vec::new(),

@@ -126,7 +126,7 @@ def emit_fn(t, insns, out):
 
     out.append("#[inline(never)]")
     out.append(
-        f"unsafe fn spec_{t}({CHAIN_PARAM}tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, "
+        f"unsafe fn spec_{t}({CHAIN_PARAM}tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, "
         f"fa: u64, fb: u64) -> u64 {{"
     )
     live = {}
@@ -410,7 +410,7 @@ def main():
     out.append("use crate::block::{alu, finish_jalr, finish_direct, go_tlb, pc_of, ras_push_at, spec_candidate, spec_load, spec_step_at, spec_store, spec_taken, Chain};")
     out.append("use crate::hart::Hart;")
     out.append("use crate::insn::{DInsn, Op, Step};")
-    out.append("use crate::bus::Bus;")
+    out.append("use crate::block::StepBus;")
     out.append("")
     covered = 0
     for t, (s, (count, insns)) in enumerate(ranked):

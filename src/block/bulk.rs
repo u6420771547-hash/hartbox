@@ -1,11 +1,12 @@
-//! Page-bounded fast paths for regular RAM copy, fill and scan loops.
+//! Budget-bounded fast paths for regular integer and RAM loops.
 
 use super::{invoke, extend, finish_direct_to, go_tlb, host_read, host_write, pc_of, tlb_entry, Chain, STEPS};
-use crate::bus::Bus;
+use crate::block::StepBus;
 use crate::hart::{FastTlb, Hart, FTLB_SETS};
 use crate::insn::{DInsn, Op, Step};
 
 mod compare;
+mod integer;
 mod reduce;
 mod scan;
 
@@ -20,6 +21,9 @@ pub(super) struct Plan {
 /// copied lane must come from its corresponding load. Temporaries can be
 /// reused, as long as each store still sees the correct value.
 pub(super) fn plan(ops: &[DInsn]) -> Option<Plan> {
+    if let Some(plan) = integer::plan(ops) {
+        return Some(plan);
+    }
     if let Some(step) = scan::plan(ops) {
         return Some(Plan { len: ops.len(), data: 0, step });
     }
@@ -197,14 +201,14 @@ unsafe fn step_bulk<const W: usize, const COPY: bool, const SIGNED: bool, const 
     chain: Chain,
     tlb: *mut FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
     // Bulk steps are only selected in cooperative execution. This keeps
     // another hart from observing host loads and stores grouped by memcpy.
-    debug_assert!(bus.mt.is_none());
+    debug_assert!((*bus.get(h)).mt.is_none());
     let first = &*d;
     let data = first.link.get();
     let len = data as u8 as usize;
@@ -356,6 +360,7 @@ unsafe fn fill<const W: usize>(host: usize, value: u64, bytes: usize) {
 
 #[cfg(test)]
 mod tests {
+    use crate::bus::Bus;
     use super::*;
     use crate::arch::RAM_BASE;
 

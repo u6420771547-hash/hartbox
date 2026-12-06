@@ -50,7 +50,7 @@ mod portable {
 mod native {
     use crate::arch::MSTATUS_FS;
     use crate::block::{pre1, step_generic, tlb_load, tlb_store, Chain};
-    use crate::bus::Bus;
+    use crate::block::StepBus;
     use crate::hart::Hart;
     use crate::insn::{DInsn, Op, Step};
 
@@ -77,7 +77,7 @@ mod native {
 
     /// Hand the instruction to the interpreter, which runs all of it.
     #[inline(always)]
-    unsafe fn slow(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+    unsafe fn slow(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
         #[cfg(test)]
         FALLBACKS.set(FALLBACKS.get() + 1);
         step_generic(chain, tlb, h, bus, d, fa, fb)
@@ -240,7 +240,7 @@ mod native {
 
     /// `flw` / `fld`.
     #[inline(never)]
-    pub(crate) unsafe fn step_fload<const N: usize>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+    pub(crate) unsafe fn step_fload<const N: usize>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
         let nx = pre1(d);
         let di = &*d;
         if fs_dirty(h) {
@@ -255,7 +255,7 @@ mod native {
 
     /// `fsw` / `fsd`.
     #[inline(never)]
-    pub(crate) unsafe fn step_fstore<const N: usize>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+    pub(crate) unsafe fn step_fstore<const N: usize>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
         let nx = pre1(d);
         let di = &*d;
         if fs_on(h) {
@@ -294,7 +294,7 @@ mod native {
     #[inline(never)]
     pub(crate) unsafe fn step_fbin<const OP: u8, const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
         h: &mut Hart,
-        bus: &mut Bus,
+        bus: StepBus,
         d: *const DInsn,
         fa: u64,
         fb: u64,
@@ -322,7 +322,7 @@ mod native {
 
     /// `fsqrt`.
     #[inline(never)]
-    pub(crate) unsafe fn step_fsqrt<const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+    pub(crate) unsafe fn step_fsqrt<const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
         let nx = pre1(d);
         let di = &*d;
         if fs_dirty(h) && rne(h, di.f) {
@@ -349,7 +349,7 @@ mod native {
     #[inline(never)]
     pub(crate) unsafe fn step_fma<const KIND: u8, const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
         h: &mut Hart,
-        bus: &mut Bus,
+        bus: StepBus,
         d: *const DInsn,
         fa: u64,
         fb: u64,
@@ -393,7 +393,7 @@ mod native {
     #[inline(never)]
     pub(crate) unsafe fn step_fsgnj<const KIND: u8, const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
         h: &mut Hart,
-        bus: &mut Bus,
+        bus: StepBus,
         d: *const DInsn,
         fa: u64,
         fb: u64,
@@ -430,7 +430,7 @@ mod native {
     #[inline(never)]
     pub(crate) unsafe fn step_fminmax<const MAX: bool, const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
         h: &mut Hart,
-        bus: &mut Bus,
+        bus: StepBus,
         d: *const DInsn,
         fa: u64,
         fb: u64,
@@ -497,7 +497,7 @@ mod native {
     #[inline(never)]
     pub(crate) unsafe fn step_fcmp<const KIND: u8, const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
         h: &mut Hart,
-        bus: &mut Bus,
+        bus: StepBus,
         d: *const DInsn,
         fa: u64,
         fb: u64,
@@ -562,7 +562,7 @@ mod native {
     #[inline(never)]
     pub(crate) unsafe fn step_fcvt_f2i<const SIGNED: bool, const LONG: bool, const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
         h: &mut Hart,
-        bus: &mut Bus,
+        bus: StepBus,
         d: *const DInsn,
         fa: u64,
         fb: u64,
@@ -609,7 +609,7 @@ mod native {
     #[inline(never)]
     pub(crate) unsafe fn step_fcvt_i2f<const SIGNED: bool, const LONG: bool, const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, 
         h: &mut Hart,
-        bus: &mut Bus,
+        bus: StepBus,
         d: *const DInsn,
         fa: u64,
         fb: u64,
@@ -636,7 +636,7 @@ mod native {
 
     /// `fcvt.s.d`.
     #[inline(never)]
-    pub(crate) unsafe fn step_fcvt_s_d(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+    pub(crate) unsafe fn step_fcvt_s_d(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
         let nx = pre1(d);
         let di = &*d;
         if fs_dirty(h) && rne(h, di.f) {
@@ -651,7 +651,7 @@ mod native {
 
     /// `fcvt.d.s`.
     #[inline(never)]
-    pub(crate) unsafe fn step_fcvt_d_s(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+    pub(crate) unsafe fn step_fcvt_d_s(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
         let nx = pre1(d);
         let di = &*d;
         if fs_dirty(h) && rne(h, di.f) {
@@ -669,7 +669,7 @@ mod native {
 
     /// `fmv.x.w` / `fmv.x.d`.
     #[inline(never)]
-    pub(crate) unsafe fn step_fmv_x<const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+    pub(crate) unsafe fn step_fmv_x<const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
         let nx = pre1(d);
         let di = &*d;
         if fs_on(h) {
@@ -682,7 +682,7 @@ mod native {
 
     /// `fmv.w.x` / `fmv.d.x`.
     #[inline(never)]
-    pub(crate) unsafe fn step_fmv_f<const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: &mut Bus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
+    pub(crate) unsafe fn step_fmv_f<const DBL: bool>(chain: Chain, tlb: *mut crate::hart::FastTlb, h: &mut Hart, bus: StepBus, d: *const DInsn, fa: u64, fb: u64) -> u64 {
         let nx = pre1(d);
         let di = &*d;
         if fs_dirty(h) {

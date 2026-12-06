@@ -7,6 +7,35 @@ use crate::hart::{Hart, Res, Trap};
 use crate::insn::{DInsn, Op};
 use crate::mmu::Access;
 
+/// A slow memory access returns two machine words, so a threaded handler can
+/// continue without keeping a stack slot alive for the helper's return value.
+#[repr(C)]
+pub(crate) struct MemoryResult {
+    value: u64,
+    cause: u8,
+}
+
+impl MemoryResult {
+    const SUCCESS: u8 = u8::MAX;
+
+    #[inline(always)]
+    fn from_result(result: Res<u64>) -> Self {
+        match result {
+            Ok(value) => Self { value, cause: Self::SUCCESS },
+            Err(trap) => Self { value: trap.tval, cause: trap.cause },
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn into_result(self) -> Res<u64> {
+        if self.cause == Self::SUCCESS {
+            Ok(self.value)
+        } else {
+            Err(Trap { cause: self.cause, tval: self.value })
+        }
+    }
+}
+
 #[inline(always)]
 fn sext32(v: u32) -> u64 {
     v as i32 as i64 as u64
@@ -97,12 +126,17 @@ impl Hart {
             // of `N` bytes stays inside the page.
             return Ok(unsafe { crate::block::host_read::<N>(va.wrapping_add(e.addend) as usize) });
         }
-        self.load_general::<N>(bus, va)
+        self.load_general::<N>(bus, va).into_result()
     }
 
     /// A load that is not in the flat TLB: translate, read, and remember the page.
     #[inline(never)]
-    pub(crate) fn load_general<const N: usize>(&mut self, bus: &mut Bus, va: u64) -> Res<u64> {
+    pub(crate) fn load_general<const N: usize>(&mut self, bus: &mut Bus, va: u64) -> MemoryResult {
+        MemoryResult::from_result(self.load_miss::<N>(bus, va))
+    }
+
+    #[inline(always)]
+    fn load_miss<const N: usize>(&mut self, bus: &mut Bus, va: u64) -> Res<u64> {
         if (va & 0xfff) + N as u64 <= 4096 {
             if let Some(host) = self.recover_load_mapping(va) {
                 // SAFETY: the cached translation maps the whole page to RAM.
@@ -145,12 +179,17 @@ impl Hart {
             unsafe { crate::block::host_write::<N>(va.wrapping_add(e.addend) as usize, val) };
             return Ok(());
         }
-        self.store_general::<N>(bus, va, val)
+        self.store_general::<N>(bus, va, val).into_result().map(|_| ())
     }
 
     /// A store that is not in the flat TLB: translate, write, and remember the page.
     #[inline(never)]
-    pub(crate) fn store_general<const N: usize>(&mut self, bus: &mut Bus, va: u64, val: u64) -> Res<()> {
+    pub(crate) fn store_general<const N: usize>(&mut self, bus: &mut Bus, va: u64, val: u64) -> MemoryResult {
+        MemoryResult::from_result(self.store_miss::<N>(bus, va, val).map(|()| 0))
+    }
+
+    #[inline(always)]
+    fn store_miss<const N: usize>(&mut self, bus: &mut Bus, va: u64, val: u64) -> Res<()> {
         if (va & 0xfff) + N as u64 <= 4096 {
             let pa = match self.recover_store_mapping(bus, va) {
                 Some(pa) => pa,

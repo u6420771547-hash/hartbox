@@ -91,6 +91,98 @@ fn decode_sequence(code: &[u32]) -> Vec<DInsn> {
 }
 
 #[test]
+fn native_dispatch_keeps_the_second_result_across_a_fence() {
+    let code = [addi(29, 29, 13), 0x0000_000f, addi(30, 29, 0), WFI];
+    let (mut h, mut bus) = run_case(&code, |h, _| h.x[29] = 81, 16, step_alui::<{ Op::Addi as u8 }, MEM>);
+    assert_eq!(h.x[30], 94);
+    h.pc = RAM_BASE;
+    let block = h.next_block(&mut bus).unwrap().unwrap();
+    let step = unsafe { (*Block::ops_ptr(block).add(2)).step.unwrap() };
+    assert!(std::ptr::fn_addr_eq(step, step_move::<false, FB> as Step));
+}
+
+#[test]
+fn integer_loop_batches_match_scalar_wrapping_and_signed_counter_updates() {
+    for (word, start) in [(false, u64::MAX - 4), (true, 0x7fff_fff9)] {
+        for delta in [3i32, -4] {
+            let counter = i_type(if word { 0x1b } else { 0x13 }, 0, 29, 29, delta);
+            let sum = 29 << 20 | 30 << 15 | 30 << 7 | if word { 0x3b } else { 0x33 };
+            let end = start.wrapping_add_signed(i64::from(delta) * 9);
+            let end = if word { sx32(end as u32) } else { end };
+            for counter_first in [false, true] {
+                let mut code = [counter, sum, branch(1, 28, 29, -8), WFI];
+                if !counter_first {
+                    code.swap(0, 1);
+                }
+                let plan = bulk::plan(&decode_sequence(&code[..3])).unwrap();
+                for budget in [1, 2, 4, 17, 128] {
+                    let (h, _) = run_case(&code, |h, _| {
+                        h.x[28] = end;
+                        h.x[29] = start;
+                        h.x[30] = 21;
+                    }, budget, plan.step);
+                    assert_eq!((h.x[29], h.instret), (end, 28));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn integer_loop_batches_follow_relational_and_equality_branches() {
+    for (op, reversed, start, bound, delta, trips) in [
+        (0, false, 14, 15, 1, 2),
+        (4, false, u64::MAX - 1, 2, 1, 4),
+        (5, false, 30, 12, -4, 5),
+        (6, true, 30, 12, -4, 5),
+        (7, true, 8, 24, 4, 5),
+    ] {
+        let (a, b) = if reversed { (28, 29) } else { (29, 28) };
+        let code = [addi(29, 29, delta), branch(op, a, b, -4), WFI];
+        let plan = bulk::plan(&decode_sequence(&code[..2])).unwrap();
+        for budget in [1, 3, 32] {
+            let (h, _) = run_case(&code, |h, _| {
+                h.x[28] = bound;
+                h.x[29] = start;
+            }, budget, plan.step);
+            assert_eq!(h.instret, 2 * trips + 1);
+        }
+    }
+}
+
+#[test]
+fn scaled_load_materializes_the_address_on_a_precise_fault() {
+    let shift = i_type(0x13, 1, 25, 26, 3);
+    for add in [27 << 20 | 25 << 15, 25 << 20 | 27 << 15] {
+        let add = add | 25 << 7 | 0x33;
+        let code = [shift, add, i_type(3, 3, 25, 25, 8), WFI];
+        let ops = decode_sequence(&code);
+        let step = idioms::triple(&ops[0], &ops[1], &ops[2]).unwrap();
+        for (base, cached) in [
+            (RAM_BASE + 0x3000, false),
+            (RAM_BASE + 0x3000, true),
+            (RAM_BASE + MEMORY_SIZE - 16, false),
+        ] {
+            let (h, _) = run_case(&code, |h, bus| {
+                h.x[26] = 2;
+                h.x[27] = base;
+                if base + 24 < RAM_BASE + MEMORY_SIZE {
+                    bus.write::<8>(base + 24, 0x9abc_def0).unwrap();
+                    if cached {
+                        h.ftlb_fill(bus, base + 24, base + 24, false);
+                    }
+                }
+            }, 16, step);
+            if base + 24 < RAM_BASE + MEMORY_SIZE {
+                assert_eq!(h.x[25], 0x9abc_def0);
+            } else {
+                assert_eq!((h.x[25], h.mepc, h.mtval), (base + 16, RAM_BASE + 8, base + 24));
+            }
+        }
+    }
+}
+
+#[test]
 fn mixed_width_reads_and_writes_share_a_page_without_reordering() {
     for store_first in [false, true] {
         for displacement in [0, 8] {

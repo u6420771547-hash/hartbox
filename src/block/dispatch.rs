@@ -11,6 +11,56 @@ pub(super) const PRELOAD_OPERANDS: bool = cfg!(all(
     not(feature = "counters")
 ));
 
+/// A threaded handler carries the bus pointer on portable targets. ARM64
+/// uses that argument for predecoded operands and reads the bus from the
+/// hart on the paths that need it.
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct StepBus {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters")))]
+    packed: u64,
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters"))))]
+    bus: *mut Bus,
+}
+
+impl StepBus {
+    #[inline(always)]
+    pub(crate) fn enter(_hart: &mut Hart, bus: &mut Bus) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters")))]
+        {
+            _hart.step_bus = bus;
+            Self { packed: 0 }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters"))))]
+        { Self { bus } }
+    }
+
+    /// Valid while the active chain holds the original borrow from `enter`.
+    #[inline(always)]
+    pub(crate) fn get(self, _hart: &Hart) -> *mut Bus {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters")))]
+        { _hart.step_bus }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters"))))]
+        { self.bus }
+    }
+
+    #[inline(always)]
+    pub(super) fn packed(self) -> u64 {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters")))]
+        { self.packed }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters"))))]
+        { 0 }
+    }
+
+    #[inline(always)]
+    fn with_operands(self, _packed: u64) -> Self {
+        #[cfg(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters")))]
+        { Self { packed: _packed } }
+        #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(feature = "counters"))))]
+        { self }
+    }
+}
+
 pub(crate) struct Dispatch {
     step: Step,
     instruction: *const DInsn,
@@ -24,16 +74,14 @@ impl Dispatch {
         chain: Chain,
         tlb: *mut FastTlb,
         hart: &mut Hart,
-        bus: &mut Bus,
+        bus: StepBus,
         preceding: u64,
         second_preceding: u64,
     ) -> u64 {
-        let last = if PRELOAD_OPERANDS {
-            self.operands
-        } else {
-            second_preceding
-        };
-        (self.step)(chain, tlb, hart, bus, self.instruction, preceding, last)
+        (self.step)(
+            chain, tlb, hart, bus.with_operands(self.operands), self.instruction,
+            preceding, second_preceding,
+        )
     }
 }
 
@@ -44,7 +92,7 @@ pub(crate) unsafe fn invoke(
     chain: Chain,
     tlb: *mut FastTlb,
     hart: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     preceding: u64,
     second_preceding: u64,
@@ -62,8 +110,7 @@ pub(crate) unsafe fn invoke(
     .run(chain, tlb, hart, bus, preceding, second_preceding)
 }
 
-/// The native dispatch carries these fields in the last argument register.
-/// Other targets and counter builds use that register for a second result.
+/// ARM64 dispatch carries these fields in the bus argument register.
 #[inline(always)]
 pub(super) unsafe fn operands(d: *const DInsn, packed: u64) -> (u8, u8, u8, i32) {
     if PRELOAD_OPERANDS {
@@ -79,10 +126,19 @@ pub(super) unsafe fn operands(d: *const DInsn, packed: u64) -> (u8, u8, u8, i32)
     }
 }
 
+#[inline(always)]
+pub(super) unsafe fn index(d: *const DInsn, packed: u64) -> u64 {
+    if PRELOAD_OPERANDS {
+        u64::from((packed >> 24) as u8)
+    } else {
+        u64::from((*d).index)
+    }
+}
+
 /// Load the next handler at the top of each step to overlap the branch target
 /// load with the work in the current instruction. On ARM64, the same pair
-/// load advances the instruction pointer and brings in the operands of the
-/// next handler before that handler begins.
+/// load brings in the handler and its operands. Advancing the pointer is
+/// independent of the load, and a branch or slow path can still use `d`.
 macro_rules! pre_fn {
     ($name:ident, $count:literal) => {
         #[inline(always)]
@@ -94,18 +150,19 @@ macro_rules! pre_fn {
                     assert!(offset_of!(DInsn, rd) == 0);
                     assert!(offset_of!(DInsn, rs1) == 1);
                     assert!(offset_of!(DInsn, rs2) == 2);
+                    assert!(offset_of!(DInsn, index) == 3);
                     assert!(offset_of!(DInsn, imm) == 4);
                     assert!(offset_of!(DInsn, step) == 8);
                     assert!(size_of::<DInsn>() == 32 && std::mem::align_of::<DInsn>() >= 8);
                 };
-                let mut instruction = d;
+                let instruction = d.add($count);
                 let operands: u64;
                 let step: usize;
                 core::arch::asm!(
-                    "ldp {operands}, {step}, [{instruction}, #{offset}]!",
-                    instruction = inout(reg) instruction,
-                    operands = out(reg) operands,
-                    step = out(reg) step,
+                    "ldp {operands}, {step}, [{current}, #{offset}]",
+                    current = in(reg) d,
+                    operands = lateout(reg) operands,
+                    step = lateout(reg) step,
                     offset = const $count * size_of::<DInsn>(),
                     options(readonly, nostack, preserves_flags),
                 );

@@ -4,7 +4,6 @@
 //! infinities, NaNs of every kind and the edges of the integer conversions, and the two
 //! must leave the same registers and the same `fflags`.
 
-use crate::block::Chain;
 use crate::arch::MSTATUS_FS;
 use crate::bus::Bus;
 use crate::fastfp::{clear_native_flags, native_flags, FALLBACKS};
@@ -244,7 +243,7 @@ impl Rig {
         self.b.break_chain();
         let before = FALLBACKS.get();
         clear_native_flags();
-        let n = unsafe { (ops[0].step.unwrap())(Chain::from_hart(&self.b), self.b.ltlb_cur, &mut self.b, &mut self.bus_b, ops.as_ptr(), 0, 0) };
+        let n = unsafe { crate::block::invoke_test(ops[0].step.unwrap(), &mut self.b, &mut self.bus_b, ops.as_ptr()) };
         let took_fast = FALLBACKS.get() == before;
         self.b.fflags |= native_flags();
         clear_native_flags();
@@ -486,7 +485,7 @@ fn native_flags_reach_the_csrs() {
     h.block_pc = 0x1000;
     h.break_chain();
     clear_native_flags();
-    unsafe { (ops[0].step.unwrap())(Chain::from_hart(&h), h.ltlb_cur, &mut h, &mut bus, ops.as_ptr(), 0, 0) };
+    unsafe { crate::block::invoke_test(ops[0].step.unwrap(), &mut h, &mut bus, ops.as_ptr()) };
     // 1/3 is inexact; the flag is still in the host register, and reading fflags sees it.
     assert_eq!(h.fflags, 0);
     assert_eq!(h.csr_read(&bus, 0x001).unwrap(), 1);
@@ -525,7 +524,7 @@ fn native_fp_loads_and_stores_use_the_flat_tlb() {
         h.pc = 0x1000;
         h.block_pc = 0x1000;
         h.break_chain();
-        let n = unsafe { (ops[0].step.unwrap())(Chain::from_hart(&h), h.ltlb_cur, &mut h, &mut bus, ops.as_ptr(), 0, 0) };
+        let n = unsafe { crate::block::invoke_test(ops[0].step.unwrap(), &mut h, &mut bus, ops.as_ptr()) };
         assert_eq!(n, 1);
     }
     assert_eq!(FALLBACKS.get(), before, "a load or store left the fast path");

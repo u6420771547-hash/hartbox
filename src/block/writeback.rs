@@ -1,7 +1,7 @@
 //! Memory runs with a single update to the address register.
 
 use super::{invoke, host_read, host_write, pre3, pre4, pre5, pre6, pre7, pre8, tlb_entry, Chain, STEPS};
-use crate::bus::Bus;
+use crate::block::StepBus;
 use crate::hart::{FastTlb, Hart, FTLB_SETS};
 use crate::insn::{DInsn, Op, Step};
 
@@ -82,7 +82,7 @@ unsafe fn step<const N: usize, const W: usize, const STORE: bool, const LEADING:
     chain: Chain,
     tlb: *mut FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,

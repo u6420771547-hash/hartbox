@@ -5,7 +5,7 @@ use crate::block::invoke;
 use super::{
     extend, finish_direct_to, host_read, iterations_to_bound, pc_of, tlb_entry, Chain, STEPS,
 };
-use crate::bus::Bus;
+use crate::block::StepBus;
 use crate::hart::{FastTlb, Hart};
 use crate::insn::{DInsn, Op, Step};
 
@@ -156,12 +156,12 @@ unsafe fn step<const W: usize, const SIGNED: bool>(
     chain: Chain,
     tlb: *mut FastTlb,
     h: &mut Hart,
-    bus: &mut Bus,
+    bus: StepBus,
     d: *const DInsn,
     fa: u64,
     fb: u64,
 ) -> u64 {
-    debug_assert!(bus.mt.is_none());
+    debug_assert!((*bus.get(h)).mt.is_none());
     let data = (*d).link.get();
     let last = data & 7;
     let branch = d.add(last);

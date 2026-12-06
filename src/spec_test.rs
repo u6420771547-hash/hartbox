@@ -4,7 +4,6 @@
 //! The templates are keyed by exact operand tuples, so no ordinary test program
 //! reaches them by accident.
 
-use crate::block::Chain;
 use crate::block::STEPS;
 use crate::bus::Bus;
 use crate::hart::Hart;
@@ -23,14 +22,10 @@ fn template_ops(spec: &Spec) -> Vec<DInsn> {
             rd: (w0 >> 8) as u8,
             rs1: (w0 >> 16) as u8,
             rs2: (w0 >> 24) as u8,
-            rs3: 0,
-            f: 0,
             len: ((w1 >> 32) & 0xff) as u8,
             index: i as u8,
             imm: (w1 as u32) as i32,
-            off: 0,
-            step: None,
-            link: std::cell::Cell::new(0),
+            ..DInsn::EMPTY
         });
     }
     ops.push(DInsn::EMPTY);
@@ -68,7 +63,7 @@ fn run(ops: &[DInsn], step: Step, in_ram: bool) -> (Hart, u64) {
     hart.block_pc = 0x1000;
     // No chaining: `finish` hands the count back at the terminator.
     hart.break_chain();
-    let retired = unsafe { crate::block::invoke(step, Chain::from_hart(&hart), hart.ltlb_cur, &mut hart, &mut bus, ops.as_ptr(), 0, 0) };
+    let retired = unsafe { crate::block::invoke_test(step, &mut hart, &mut bus, ops.as_ptr()) };
     (hart, retired)
 }
 
@@ -157,7 +152,7 @@ fn muldiv_steps_match_the_interpreter() {
                     fast.pc = 0x1000;
                     fast.block_pc = 0x1000;
                     fast.break_chain();
-                    let n = unsafe { crate::block::invoke(ops_v[0].step.unwrap(), Chain::from_hart(&fast), fast.ltlb_cur, &mut fast, &mut bus, ops_v.as_ptr(), 0, 0) };
+                    let n = unsafe { crate::block::invoke_test(ops_v[0].step.unwrap(), &mut fast, &mut bus, ops_v.as_ptr()) };
                     assert_eq!(n, 1);
                     assert_eq!(slow.x, fast.x, "{op:?} {a:#x} {b:#x} rd={rd}");
                 }
